@@ -4,11 +4,15 @@ import sqlite3
 import time
 from dataclasses import asdict
 
-from feed import Alert, BIOMES, EVENT_NAMES, RARITIES
+from feed import ANGELS_ALIASES, ANGELS_BIOME, EXCLUDED_EGG_BIOMES, Alert, BIOMES, EVENT_NAMES, RARITIES, egg_biome
 
 
 def location_key(name):
     return hashlib.sha256(name.casefold().encode()).hexdigest()[:16]
+
+
+MERGED_LOCATION_KEYS = {location_key(label): location_key(ANGELS_BIOME) for label in ANGELS_ALIASES}
+EXCLUDED_LOCATION_KEYS = {location_key(label) for label in EXCLUDED_EGG_BIOMES}
 
 
 def default_filters():
@@ -20,7 +24,8 @@ def matches(alert, filters):
         return alert.event in filters['event']
     selected = filters['location']
     return alert.rarity in filters['rarity'] and (
-        selected is None or any(location_key(place) in selected for place in alert.locations)
+        selected is None or any(location_key(label) in selected
+                                for place in alert.locations if (label := egg_biome(place)))
     )
 
 
@@ -54,10 +59,28 @@ class Storage:
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO metadata VALUES (?, ?)', ('since', int(time.time())))
             self.add_locations(BIOMES)
+            self.migrate_locations()
+
+    def migrate_locations(self):
+        obsolete = EXCLUDED_LOCATION_KEYS | (MERGED_LOCATION_KEYS.keys() - {location_key(ANGELS_BIOME)})
+        self.db.executemany('DELETE FROM locations WHERE key = ?', ((key,) for key in obsolete))
+        self.db.execute('UPDATE locations SET name = ? WHERE key = ?',
+                        (ANGELS_BIOME, location_key(ANGELS_BIOME)))
+        for row in self.db.execute('SELECT id, prefs FROM chats').fetchall():
+            filters = json.loads(row['prefs'])
+            selected = filters['location']
+            if selected is None:
+                continue
+            normalized = list(dict.fromkeys(MERGED_LOCATION_KEYS.get(key, key) for key in selected
+                                            if key not in EXCLUDED_LOCATION_KEYS))
+            if normalized != selected:
+                filters['location'] = normalized
+                self.db.execute('UPDATE chats SET prefs = ? WHERE id = ?',
+                                (json.dumps(filters), row['id']))
 
     def add_locations(self, labels):
         self.db.executemany('INSERT OR IGNORE INTO locations VALUES (?, ?)',
-                            ((location_key(name), name) for name in labels))
+                            ((location_key(name), name) for label in labels if (name := egg_biome(label))))
 
     def locations(self):
         return dict(self.db.execute('SELECT key, name FROM locations ORDER BY name COLLATE NOCASE'))
@@ -80,6 +103,8 @@ class Storage:
 
     def update_filter(self, chat_id, group, key, enable):
         filters, since = self.chat(chat_id)
+        if group == 'location':
+            key = MERGED_LOCATION_KEYS.get(key, key)
         if group == 'location' and key == 'all':
             filters[group] = None
         else:

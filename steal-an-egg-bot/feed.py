@@ -19,14 +19,24 @@ EVENT_NAMES = {key: event[0] for key, event in (RANDOM_EVENTS | SCHEDULED_EVENTS
 BIOMES = (
     'Forest', 'Lake', 'Desert', 'Jungle', 'Snow', 'Volcano', 'Abyss Ocean', 'Prehistoric',
     'Stormlands', 'Cosmic', 'Cherry Blossom', 'Titan Temple', 'Angels & Demons',
-    'Angels', 'Demons', 'Enchanted Forest', 'Aliens', 'Alien Lagoon',
-    'Halloween Dimension', 'Rift', 'Frozen Tundra',
+    'Enchanted Forest', 'Aliens',
 )
+ANGELS_BIOME = 'Angels & Demons'
+ANGELS_ALIASES = {'angels', 'demons', 'angel & demons', 'angels & demons', 'angels and demons'}
+EXCLUDED_EGG_BIOMES = {'alien lagoon', 'frozen tundra', 'halloween dimension', 'rift'}
 MAX_AGE = 300
 
 
 def clean(value):
     return ' '.join(value.split())[:150] if isinstance(value, str) else ''
+
+
+def egg_biome(value):
+    label = clean(value)
+    key = label.casefold()
+    if key in EXCLUDED_EGG_BIOMES:
+        return ''
+    return ANGELS_BIOME if key in ANGELS_ALIASES else label
 
 
 @dataclass(frozen=True)
@@ -40,6 +50,7 @@ class Alert:
     locations: tuple = ()
     event: str = ''
     scheduled: bool = False
+    income: int | float | None = None
 
 
 def timestamp(value):
@@ -65,13 +76,15 @@ def parse_feed(payload, now):
         at = timestamp(row.get('at'))
         if rarity not in RARITIES or not (identity and name and at):
             continue
-        biome = clean(row.get('biome'))
-        facts = row.get('facts')
-        place = clean(facts.get('place')) if isinstance(facts, dict) else ''
+        biome = egg_biome(row.get('biome'))
+        facts = row['facts'] if isinstance(row.get('facts'), dict) else {}
+        place = egg_biome(facts.get('place'))
         locations = tuple(dict.fromkeys(label for label in (biome, place) if label))
-        display_place = ' · '.join(locations)
-        alerts.append(Alert(f'egg:{identity}', at, at + MAX_AGE, name, display_place,
-                            rarity, locations))
+        income = facts.get('income')
+        if type(income) not in (int, float) or not 0 <= income < 1e30:
+            income = None
+        alerts.append(Alert(f'egg:{identity}', at, at + MAX_AGE, name, biome or place,
+                            rarity, locations, income=income))
 
     for key, (name, place) in RANDOM_EVENTS.items():
         event = payload.get(key)

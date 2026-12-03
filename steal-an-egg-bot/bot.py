@@ -6,15 +6,16 @@ import re
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from feed import EVENT_NAMES, FEED_URL, LIVE_URL, RARITIES, fetch_alerts, scheduled_alerts
+from feed import EVENT_NAMES, FEED_URL, RARITIES, egg_biome, fetch_alerts, scheduled_alerts
 from storage import Storage, matches
 
 ROOT = Path(__file__).resolve().parent
-TITLES = {'rarity': 'Редкость яйца', 'location': 'Локации яиц', 'event': 'Игровые события'}
+FILTER_GROUPS = {'rarity': 'eggs', 'location': 'eggs', 'event': 'event'}
 LOG = logging.getLogger('egg_bot')
 DEFAULT_POLL_SECONDS = 5
 
@@ -59,6 +60,11 @@ def button(text, data):
     return {'text': text, 'callback_data': data}
 
 
+def filter_buttons(group, options, selected):
+    return [button(('✅ ' if key in selected else '▫️ ') + name,
+                   f'set:{group}:{key}:{int(key not in selected)}') for key, name in options.items()]
+
+
 def menu(storage, chat_id, page):
     prefs, since = storage.chat(chat_id)
     if page == 'main':
@@ -66,27 +72,33 @@ def menu(storage, chat_id, page):
         toggle = button('⏸ Пауза', 'enable:0') if since is not None else button('▶️ Включить', 'enable:1')
         return (f'🔔 Steal an Egg\nУведомления {status}.\n\n'
                 'Выберите редкости, локации и события. Для яиц должны совпасть и редкость, и локация.',
-                [[button(TITLES['rarity'], 'menu:rarity'), button(TITLES['location'], 'menu:location')],
-                 [button(TITLES['event'], 'menu:event')], [toggle]])
+                [[button('🥚 Фильтры яиц', 'menu:eggs')],
+                 [button('Игровые события', 'menu:event')], [toggle]])
 
-    options = {'rarity': RARITIES, 'event': EVENT_NAMES, 'location': storage.locations()}[page]
-    selected = prefs[page]
-    rows = []
-    if page == 'location':
-        rows.append([button(('✅ ' if selected is None else '▫️ ') + 'Все локации', 'set:location:all:1')])
-    for key, name in options.items():
-        checked = key in (selected or [])
-        rows.append([button(('✅ ' if checked else '▫️ ') + name,
-                            f'set:{page}:{key}:{int(not checked)}')])
-    if page == 'location':
-        choices = rows[1:]
-        rows = rows[:1] + [choices[i] + (choices[i+1] if i+1 < len(choices) else [])
-                           for i in range(0, len(choices), 2)]
+    if page == 'eggs':
+        selected = prefs['location']
+        all_label = ('✅ ' if selected is None else '▫️ ') + 'Все локации'
+        choices = filter_buttons('location', storage.locations(), selected or [])
+        rows = [filter_buttons('rarity', RARITIES, prefs['rarity']),
+                [button(all_label, 'set:location:all:1')]]
+        rows.extend(choices[i:i + 2] for i in range(0, len(choices), 2))
+        text = '🥚 Фильтры яиц\n\n' \
+               'Выберите редкости в первой строке и локации ниже. Оба фильтра действуют вместе.'
+    else:
+        rows = [[choice] for choice in filter_buttons('event', EVENT_NAMES, prefs['event'])]
+        text = 'Игровые события\n\nВключите события, о начале которых хотите узнать.'
     rows.append([button('← Назад', 'menu:main')])
-    help_text = {'rarity': 'Можно выбрать несколько редкостей.',
-                 'location': 'Выберите несколько локаций или «Все локации».',
-                 'event': 'Включите события, о начале которых хотите узнать.'}
-    return f'{TITLES[page]}\n\n{help_text[page]}', rows
+    return text, rows
+
+
+def format_income(income):
+    if income is None:
+        return 'Нет данных'
+    for divisor, suffix in ((10**18, 'Qi'), (10**15, 'Qa'), (10**12, 'T'),
+                            (10**9, 'B'), (10**6, 'M'), (10**3, 'K'), (1, '')):
+        if income >= divisor or divisor == 1:
+            value = f'{income / divisor:.2f}'.rstrip('0').rstrip('.')
+            return f'${value}{suffix}/s'
 
 
 class Bot:
@@ -103,14 +115,20 @@ class Bot:
         return f'{value:%d.%m %H:%M:%S} {value.tzname()}'
 
     def alert_text(self, alert):
-        if alert.scheduled:
-            heading = '🗓 Идёт по расписанию' if time.time() >= alert.at + 15 else '🗓 Начало по расписанию'
-        elif alert.event:
-            heading = '🎉 Сообщение о начале события'
+        fields = [('ℹ️', 'Название', alert.name)]
+        if alert.event:
+            heading = 'Событие уже идёт!' if alert.scheduled and time.time() >= alert.at + 15 else 'Началось новое событие!'
+            fields.append(('🏝', 'Биом', alert.place or 'Не указан'))
         else:
-            heading = f'🥚 {RARITIES[alert.rarity]} · Сообщение о спавне'
-        return (f'{heading}\n{alert.name}\n📍 {alert.place or "Локация не указана"}\n'
-                f'🕒 {self.display_time(alert.at)}\n{LIVE_URL}')
+            rarity = RARITIES[alert.rarity]
+            heading = f'Заспавнилось {rarity} яйцо!'
+            biome = next((name for place in alert.locations if (name := egg_biome(place))), 'Не указан')
+            fields.extend([('✨', 'Редкость', rarity), ('🏝', 'Биом', biome),
+                           ('💰', 'Доход', format_income(alert.income))])
+        details = '\n'.join(f'{icon} | <b>{label}: {escape(value, quote=False)}</b>'
+                            for icon, label, value in fields)
+        note = '\n<i>По расписанию</i>' if alert.scheduled else ''
+        return f'🚨 <b>{heading}</b>\n\n<blockquote>{details}</blockquote>{note}'
 
     def show_menu(self, chat_id, page='main', message_id=None):
         text, rows = menu(self.storage, chat_id, page)
@@ -134,11 +152,12 @@ class Bot:
             chat_id = message['chat']['id']
             data = callback.get('data', '').split(':')
             page = 'main'
-            if len(data) == 2 and data[0] == 'menu' and data[1] in (TITLES.keys() | {'main'}):
-                page = data[1]
-            elif len(data) == 4 and data[0] == 'set' and data[1] in TITLES and data[3] in ('0', '1'):
-                _, page, key, enable = data
-                self.storage.update_filter(chat_id, page, key, enable == '1')
+            if len(data) == 2 and data[0] == 'menu' and data[1] in (FILTER_GROUPS.keys() | {'main', 'eggs'}):
+                page = FILTER_GROUPS.get(data[1], data[1])
+            elif len(data) == 4 and data[0] == 'set' and data[1] in FILTER_GROUPS and data[3] in ('0', '1'):
+                _, group, key, enable = data
+                self.storage.update_filter(chat_id, group, key, enable == '1')
+                page = FILTER_GROUPS[group]
             elif data in (['enable', '0'], ['enable', '1']):
                 self.storage.set_enabled(chat_id, data[1] == '1')
             self.telegram.call('answerCallbackQuery', callback_query_id=callback['id'])
@@ -184,7 +203,7 @@ class Bot:
                 self.storage.finish(chat_id, alert.id)
                 continue
             try:
-                self.telegram.send(chat_id, self.alert_text(alert))
+                self.telegram.send(chat_id, self.alert_text(alert), parse_mode='HTML')
             except TelegramError as error:
                 if error.code == 403:
                     self.storage.set_enabled(chat_id, False)
