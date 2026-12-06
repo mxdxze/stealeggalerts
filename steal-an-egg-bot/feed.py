@@ -23,12 +23,12 @@ EVENT_NAMES = {key: event[0] for key, event in (RANDOM_EVENTS | SCHEDULED_EVENTS
 BIOMES = (
     'Forest', 'Lake', 'Desert', 'Jungle', 'Snow', 'Volcano', 'Abyss Ocean', 'Prehistoric',
     'Stormlands', 'Cosmic', 'Cherry Blossom', 'Titan Temple', 'Angels & Demons',
-    'Enchanted Forest', 'Aliens',
+    'Enchanted Forest', 'Aliens', 'Tundra',
 )
 ANGELS_BIOME = 'Angels & Demons'
 ANGELS_ALIASES = {'angel', 'angels', 'demon', 'demons', 'light dark',
                   'angel & demons', 'angels & demons', 'angels and demons'}
-EXCLUDED_EGG_BIOMES = {'alien lagoon', 'frozen tundra', 'tundra', 'halloween dimension', 'rift'}
+EXCLUDED_EGG_BIOMES = {'alien lagoon', 'frozen tundra', 'halloween dimension', 'rift'}
 MAX_AGE = 300
 
 

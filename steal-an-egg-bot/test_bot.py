@@ -296,6 +296,19 @@ class BotTests(unittest.TestCase):
         self.assertNotEqual(first[0].id, next_period[0].id)
         self.assertEqual(parse_eggs({**payload, 'high_rarity_waiting': True}, self.now), [])
 
+    def test_tundra_is_selectable_and_matches_pluvarion_eggs(self):
+        tundra = location_key('Tundra')
+        self.assertEqual(self.storage.locations()[tundra], 'Tundra')
+        self.assertNotIn(location_key('Frozen Tundra'), self.storage.locations())
+        self.storage.set_enabled(10, True)
+        self.storage.update_filter(10, 'location', tundra, True)
+        payload = sample(self.now)
+        payload['high_rarity_records'][0]['area_id'] = 'Tundra'
+        self.storage.ingest(parse_eggs(payload, self.now), self.now)
+        self.bot.deliver()
+        self.assertEqual(len(self.telegram.sent), 1)
+        self.assertIn('Биом: Tundra', self.telegram.sent[0][1])
+
     def test_source_switch_keeps_legacy_queue_and_skips_already_visible_eggs(self):
         self.storage.set_enabled(10, True)
         egg = next(alert for alert in self.alerts if alert.rarity == 'secret')
