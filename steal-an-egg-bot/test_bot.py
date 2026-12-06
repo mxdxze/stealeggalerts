@@ -2,13 +2,13 @@ import json
 import tempfile
 import time
 import unittest
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
 from bot import Bot, TelegramError, menu
-from feed import parse_feed, scheduled_alerts
+from feed import parse_eggs, parse_events, scheduled_alerts
 from storage import Storage, location_key
 
 
@@ -28,16 +28,23 @@ class FakeTelegram:
 
 
 def sample(now):
-    return {'built': now * 1000, 'spawns': [
-        {'id': '1577465682545737872:1', 'at': now * 1000, 'name': 'Pure Jellyfish Egg',
-         'rarity': 'secret', 'biome': 'Angels & Demons', 'facts': {'place': 'Angels', 'income': 225000000}},
-        {'id': '1577453102150459394:0', 'at': now * 1000, 'name': 'Archangel Egg',
-         'rarity': 'divine', 'biome': 'Angels & Demons', 'facts': {'place': 'Angels'}},
-        {'id': '1577465682545737872:0', 'at': now * 1000, 'name': 'Stag Egg',
-         'rarity': 'secret', 'biome': 'Cherry Blossom', 'facts': {'place': 'Cherry Blossom'}},
-        {'id': 'eternal-fixture', 'at': now * 1000, 'name': 'Eternal Lunar Dragon Egg',
-         'rarity': 'eternal', 'biome': 'Cosmic'},
-    ], 'bloom': {'at': now * 1000}, 'rick': {'at': now * 1000, 'until': (now + 180) * 1000}}
+    period = now // 300 * 300
+    return {'generated_at': datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            'snapshot_period': datetime.fromtimestamp(period, timezone.utc).isoformat(),
+            'snapshot_created_at': datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            'next_refresh_unix': period + 300, 'high_rarity_waiting': False,
+            'high_rarity_records': [
+                {'record_key': 'pure-jellyfish', 'display_name': 'Pure Jellyfish Egg',
+                 'rarity': 'Secret', 'area_id': 'Light Dark', 'nest_id': 'Slot_001'},
+                {'record_key': 'archangel', 'display_name': 'Archangel Egg',
+                 'rarity': 'Divine', 'area_id': 'Angel'},
+                {'record_key': 'stag', 'display_name': 'Stag Egg', 'rarity': 'Secret', 'area_id': 'Cherry Blossom'},
+                {'record_key': 'lunar', 'display_name': 'Eternal Lunar Dragon Egg',
+                 'rarity': 'Eternal', 'area_id': 'Cosmic'},
+            ], 'world_events': [
+                {'event_type': 'ButterflyBloom', 'last_started_at_unix': now, 'duration_seconds': 300, 'biome': ''},
+                {'event_type': 'SlickRick', 'last_started_at_unix': now, 'duration_seconds': 180, 'biome': ''},
+            ]}
 
 
 class BotTests(unittest.TestCase):
@@ -53,7 +60,8 @@ class BotTests(unittest.TestCase):
         self.addCleanup(self.storage.db.close)
         self.telegram = FakeTelegram()
         self.bot = Bot(self.telegram, self.storage, timezone.utc)
-        self.alerts = parse_feed(sample(self.now), self.now)
+        payload = sample(self.now)
+        self.alerts = parse_eggs(payload, self.now) + parse_events(payload, self.now)
 
     def test_selects_both_egg_filters_and_independent_events(self):
         self.storage.set_enabled(10, True)
@@ -88,7 +96,7 @@ class BotTests(unittest.TestCase):
 
     def test_history_and_duplicates_across_restart(self):
         self.storage.set_enabled(10, True)
-        past = parse_feed(sample(self.now - 10), self.now)
+        past = parse_eggs(sample(self.now - 610), self.now - 610)
         self.storage.ingest(past, self.now)
         self.assertEqual(self.storage.pending(self.now), [])
         self.storage.ingest(self.alerts, self.now)
@@ -122,14 +130,16 @@ class BotTests(unittest.TestCase):
 
     def test_schedule_and_stale_feed(self):
         with self.assertRaises(ValueError):
-            parse_feed(sample(self.now), self.now + 901)
+            parse_events(sample(self.now), self.now + 901)
         hour = self.now // 3600 * 3600
-        eclipse, skyfall = scheduled_alerts(hour + 25 * 60 + 1)
+        eclipse, skyfall, snowstorm = scheduled_alerts(hour + 25 * 60 + 1)
         self.assertEqual(eclipse.at, hour + 25 * 60)
         self.assertEqual(skyfall.at, hour)
-        next_eclipse, next_skyfall = scheduled_alerts(hour + 55 * 60 + 1)
+        next_eclipse, next_skyfall, next_snowstorm = scheduled_alerts(hour + 55 * 60 + 1)
         self.assertEqual(next_eclipse.at, hour + 55 * 60)
         self.assertEqual(next_skyfall.at, hour + 30 * 60)
+        self.assertEqual(snowstorm.at, hour - 10)
+        self.assertEqual(next_snowstorm.at, hour + 30 * 60 - 10)
         self.assertIn('По расписанию', self.bot.alert_text(eclipse))
 
     def test_eclipse_filter_can_be_enabled_mid_round(self):
@@ -192,7 +202,10 @@ class BotTests(unittest.TestCase):
             self.assertTrue(sent.wait(timeout=3), 'Egg delivery waited for Telegram polling to finish')
             raise TelegramError(409)
 
-        def fetch():
+        def fetch(section):
+            if section == 'events':
+                self.assertTrue(sent.wait(timeout=3), 'Egg delivery waited for event polling to finish')
+                return []
             self.assertTrue(started.wait(timeout=2))
             return [egg]
 
@@ -229,9 +242,10 @@ class BotTests(unittest.TestCase):
                          [location_key('Angels & Demons'), location_key('Cherry Blossom')])
         self.assertEqual(reopened.chat(20)[0]['location'], [])
         payload = sample(self.now)
-        payload['spawns'].extend({**payload['spawns'][0], 'id': f'biome-{i}', 'biome': name,
-                                  'facts': {'place': name}} for i, name in enumerate(removed + aliases))
-        reopened.ingest(parse_feed(payload, self.now), self.now)
+        records = payload['high_rarity_records']
+        records.extend({**records[0], 'record_key': f'biome-{i}', 'area_id': name}
+                       for i, name in enumerate(removed + aliases))
+        reopened.ingest(parse_eggs(payload, self.now), self.now)
         _, rows = menu(reopened, 10, 'eggs')
         self.assertEqual([item['text'] for item in rows[0]], ['✅ Secret', '✅ Eternal', '✅ Divine'])
         labels = [item['text'].split(' ', 1)[1] for row in rows for item in row]
@@ -252,16 +266,14 @@ class BotTests(unittest.TestCase):
         self.assertNotIn('secret', filters['rarity'])
         self.assertEqual(filters['location'], [location_key('Angels & Demons')])
 
-    def test_notification_format_escapes_feed_text_and_displays_income(self):
+    def test_notification_format_escapes_feed_text_and_omits_income(self):
         payload = sample(self.now)
-        payload['spawns'][0]['name'] = 'Egg <Rare> & Co'
-        egg, other, *_ = parse_feed(payload, self.now)
+        payload['high_rarity_records'][0]['display_name'] = 'Egg <Rare> & Co'
+        egg, *_ = parse_eggs(payload, self.now)
         self.assertEqual(self.bot.alert_text(egg),
                          '🚨 <b>Заспавнилось Secret яйцо!</b>\n\n'
                          '<blockquote>ℹ️ | <b>Название: Egg &lt;Rare&gt; &amp; Co</b>\n'
-                         '✨ | <b>Редкость: Secret</b>\n🏝 | <b>Биом: Angels &amp; Demons</b>\n'
-                         '💰 | <b>Доход: $225M/s</b></blockquote>')
-        self.assertIn('Доход: Нет данных', self.bot.alert_text(other))
+                         '✨ | <b>Редкость: Secret</b>\n🏝 | <b>Биом: Angels &amp; Demons</b></blockquote>')
         eclipse = next(scheduled_alerts(self.now))
         self.assertIn('Биом: Alien Lagoon', self.bot.alert_text(eclipse))
         bloom = next(alert for alert in self.alerts if alert.event == 'bloom')
@@ -269,6 +281,35 @@ class BotTests(unittest.TestCase):
                          '🚨 <b>Началось новое событие!</b>\n\n'
                          '<blockquote>ℹ️ | <b>Название: Butterfly Bloom</b>\n'
                          '🏝 | <b>Биом: Enchanted Forest</b></blockquote>')
+
+    def test_eggs_use_only_current_ready_snapshot_and_have_stable_ids(self):
+        payload = sample(self.now)
+        record = payload['high_rarity_records'][-1]
+        record['area_id'] = 'Alien'
+        payload['latest_rare_drops'] = [{**record, 'record_key': 'history-only'}]
+        first = parse_eggs(payload, self.now)
+        self.assertEqual(len(first), 4)
+        self.assertEqual(first[-1].locations, ('Aliens',))
+        self.assertEqual(parse_eggs(payload, self.now + 20), first)
+        self.assertEqual(parse_eggs(payload, payload['next_refresh_unix']), [])
+        next_period = parse_eggs(sample(self.now + 300), self.now + 300)
+        self.assertNotEqual(first[0].id, next_period[0].id)
+        self.assertEqual(parse_eggs({**payload, 'high_rarity_waiting': True}, self.now), [])
+
+    def test_source_switch_keeps_legacy_queue_and_skips_already_visible_eggs(self):
+        self.storage.set_enabled(10, True)
+        egg = next(alert for alert in self.alerts if alert.rarity == 'secret')
+        self.storage.ingest([egg], self.now)
+        with self.storage.db:
+            row = self.storage.db.execute('SELECT payload FROM seen WHERE id = ?', (egg.id,)).fetchone()
+            payload = {**json.loads(row[0]), 'income': 225000000}
+            self.storage.db.execute('UPDATE seen SET payload = ? WHERE id = ?', (json.dumps(payload), egg.id))
+            self.storage.db.execute("DELETE FROM metadata WHERE key = 'pluvarion_since'")
+        self.clock.return_value += 10
+        reopened = Storage(self.path)
+        self.addCleanup(reopened.db.close)
+        reopened.ingest(self.alerts[:4], self.now + 10)
+        self.assertEqual([queued.id for _, queued in reopened.pending(self.now + 10)], [egg.id])
 
 
 if __name__ == '__main__':

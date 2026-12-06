@@ -17,7 +17,8 @@ from storage import Storage, matches
 ROOT = Path(__file__).resolve().parent
 FILTER_GROUPS = {'rarity': 'eggs', 'location': 'eggs', 'event': 'event'}
 LOG = logging.getLogger('egg_bot')
-DEFAULT_POLL_SECONDS = 5
+DEFAULT_POLL_SECONDS = 2
+EVENT_POLL_SECONDS = 15
 
 
 class TelegramError(Exception):
@@ -91,23 +92,13 @@ def menu(storage, chat_id, page):
     return text, rows
 
 
-def format_income(income):
-    if income is None:
-        return 'Нет данных'
-    for divisor, suffix in ((10**18, 'Qi'), (10**15, 'Qa'), (10**12, 'T'),
-                            (10**9, 'B'), (10**6, 'M'), (10**3, 'K'), (1, '')):
-        if income >= divisor or divisor == 1:
-            value = f'{income / divisor:.2f}'.rstrip('0').rstrip('.')
-            return f'${value}{suffix}/s'
-
-
 class Bot:
     def __init__(self, telegram, storage, display_zone):
         self.telegram = telegram
         self.storage = storage
         self.display_zone = display_zone
-        self.feed_ok = None
-        self.feed_error = False
+        self.feed_ok = {}
+        self.feed_errors = set()
         self.send_after = 0
 
     def display_time(self, at):
@@ -122,9 +113,9 @@ class Bot:
         else:
             rarity = RARITIES[alert.rarity]
             heading = f'Заспавнилось {rarity} яйцо!'
-            biome = next((name for place in alert.locations if (name := egg_biome(place))), 'Не указан')
-            fields.extend([('✨', 'Редкость', rarity), ('🏝', 'Биом', biome),
-                           ('💰', 'Доход', format_income(alert.income))])
+            biome = next((name for place in alert.locations if (name := egg_biome(place))),
+                         alert.place or 'Не указан')
+            fields.extend([('✨', 'Редкость', rarity), ('🏝', 'Биом', biome)])
         details = '\n'.join(f'{icon} | <b>{label}: {escape(value, quote=False)}</b>'
                             for icon, label, value in fields)
         note = '\n<i>По расписанию</i>' if alert.scheduled else ''
@@ -180,17 +171,22 @@ class Bot:
         elif command == '/test':
             self.telegram.send(chat_id, '✅ Тестовое сообщение доставлено. Фильтры открываются через /filters.')
         elif command == '/status':
-            state = 'временно недоступна' if self.feed_error else 'ожидаю первую проверку'
-            if self.feed_ok is not None:
-                checked = self.display_time(self.feed_ok)
-                state = f'{state}. Последняя успешная проверка {checked}' if self.feed_error else f'доступна. Проверено {checked}'
+            statuses = []
+            for section, label in (('eggs', 'Яйца'), ('events', 'События')):
+                state = 'временно недоступны' if section in self.feed_errors else 'ожидаю первую проверку'
+                if section in self.feed_ok:
+                    checked = self.display_time(self.feed_ok[section])
+                    state = (f'{state}. Последний ответ {checked}' if section in self.feed_errors
+                             else f'доступны. Проверено {checked}')
+                statuses.append(f'{label} · {state}')
             now = int(time.time())
             eclipse = next(alert for alert in scheduled_alerts(now) if alert.event == 'eclipse')
             prefs, since = self.storage.chat(chat_id)
             filter_state = 'включены' if since is not None and matches(eclipse, prefs) else 'выключены'
             round_state = (f'Текущий раунд до {self.display_time(eclipse.expires)}.' if now < eclipse.expires
                            else f'Следующий раунд в {self.display_time(eclipse.at + 1800)}.')
-            self.telegram.send(chat_id, f'Лента EggPing {state}.\n\n'
+            source_status = '\n'.join(statuses)
+            self.telegram.send(chat_id, f'Pluvarion\n{source_status}\n\n'
                                f'Cosmic Eclipse · уведомления {filter_state}.\n{round_state}')
 
     def deliver(self):
@@ -220,10 +216,13 @@ class Bot:
 
     def run(self, interval):
         offset = 0
-        next_feed = next_updates = 0
-        feed_request = updates_request = None
-        feed_backoff = interval
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        next_updates = 0
+        updates_request = None
+        intervals = {'eggs': interval, 'events': EVENT_POLL_SECONDS}
+        next_feed = dict.fromkeys(intervals, 0)
+        feed_requests = dict.fromkeys(intervals)
+        feed_backoff = intervals.copy()
+        with ThreadPoolExecutor(max_workers=3) as pool:
             while True:
                 if updates_request is not None and updates_request.done():
                     try:
@@ -242,40 +241,46 @@ class Bot:
                             offset = update['update_id'] + 1
                     updates_request = None
 
-                if feed_request is not None and feed_request.done():
+                for section, request in feed_requests.items():
+                    if request is None or not request.done():
+                        continue
                     try:
-                        alerts = feed_request.result()
+                        alerts = request.result()
                     except (OSError, ValueError) as error:
-                        LOG.warning('Лента EggPing недоступна: %s', error)
-                        self.feed_error = True
-                        feed_backoff = max(interval, min(feed_backoff * 2, 60))
+                        LOG.warning('Лента Pluvarion (%s) недоступна: %s', section, error)
+                        self.feed_errors.add(section)
+                        delay = max(intervals[section], min(feed_backoff[section] * 2, 60))
                         retry_after = error.headers.get('Retry-After', '') if isinstance(error, HTTPError) else ''
                         if retry_after.isdecimal():
-                            feed_backoff = max(feed_backoff, int(retry_after))
-                        next_feed = time.monotonic() + feed_backoff
+                            delay = max(delay, int(retry_after))
+                        feed_backoff[section] = delay
+                        next_feed[section] = time.monotonic() + delay
                     else:
                         now = int(time.time())
                         self.storage.ingest(alerts, now)
-                        self.feed_ok = now
-                        self.feed_error = False
-                        feed_backoff = interval
-                    feed_request = None
+                        self.feed_ok[section] = now
+                        self.feed_errors.discard(section)
+                        feed_backoff[section] = intervals[section]
+                    feed_requests[section] = None
 
                 now = int(time.time())
                 self.storage.ingest(scheduled_alerts(now), now)
                 self.deliver()
 
-                if feed_request is None and time.monotonic() >= next_feed:
-                    feed_request = pool.submit(fetch_alerts)
-                    next_feed = time.monotonic() + interval
+                for section, request in feed_requests.items():
+                    if request is None and time.monotonic() >= next_feed[section]:
+                        feed_requests[section] = pool.submit(fetch_alerts, section)
+                        next_feed[section] = time.monotonic() + intervals[section]
                 if updates_request is None and time.monotonic() >= next_updates:
                     updates_request = pool.submit(self.telegram.call, 'getUpdates', offset=offset, timeout=10,
                                                   allowed_updates=['message', 'callback_query'])
-                pending = [request for request in (feed_request, updates_request) if request is not None]
+                pending = [request for request in (*feed_requests.values(), updates_request) if request is not None]
+                timeout = min([1, *(max(0, next_feed[section] - time.monotonic())
+                                    for section, request in feed_requests.items() if request is None)])
                 if pending:
-                    wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+                    wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
                 else:
-                    time.sleep(1)
+                    time.sleep(timeout)
 
 
 def load_config():
@@ -283,22 +288,23 @@ def load_config():
     if file.exists():
         for line in file.read_text(encoding='utf-8-sig').splitlines():
             key, sep, value = line.partition('=')
-            if sep and key.strip() in ('TELEGRAM_BOT_TOKEN', 'EGGPING_POLL_SECONDS', 'DISPLAY_UTC_OFFSET'):
+            if sep and key.strip() in ('TELEGRAM_BOT_TOKEN', 'PLUVARION_POLL_SECONDS', 'DISPLAY_UTC_OFFSET'):
                 os.environ.setdefault(key.strip(), value.strip().strip('"\''))
 
 
 def main():
     parser = argparse.ArgumentParser(description='Telegram-уведомления о Steal an Egg')
-    parser.add_argument('--check-feed', action='store_true', help='проверить EggPing без токена и базы')
+    parser.add_argument('--check-feed', action='store_true', help='проверить Pluvarion без токена и базы')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.check_feed:
         try:
-            alerts = fetch_alerts()
+            eggs = fetch_alerts('eggs')
+            events = fetch_alerts('events')
         except (URLError, OSError, ValueError) as error:
             raise SystemExit(f'Не удалось прочитать {FEED_URL} — {error}') from None
-        print(f'EggPing доступен. Яйца в ленте: {sum(not a.event for a in alerts)}. '
-              f'Отметки случайных событий: {sum(bool(a.event) for a in alerts)}.')
+        print(f'Pluvarion доступен. Яйца в текущем блоке: {len(eggs)}. '
+              f'Активные случайные события: {len(events)}.')
         return
 
     load_config()
@@ -306,14 +312,14 @@ def main():
     if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', token):
         raise SystemExit('Укажите токен @BotFather в TELEGRAM_BOT_TOKEN в файле .env.')
     try:
-        interval = int(os.environ.get('EGGPING_POLL_SECONDS', DEFAULT_POLL_SECONDS))
+        interval = int(os.environ.get('PLUVARION_POLL_SECONDS', DEFAULT_POLL_SECONDS))
         utc = os.environ.get('DISPLAY_UTC_OFFSET', '+07:00')
-        if interval < 5 or not re.fullmatch(r'[+-]\d{2}:[0-5]\d', utc):
+        if interval < 2 or not re.fullmatch(r'[+-]\d{2}:[0-5]\d', utc):
             raise ValueError
         minutes = (int(utc[1:3]) * 60 + int(utc[4:])) * (-1 if utc[0] == '-' else 1)
         zone = timezone(timedelta(minutes=minutes))
     except ValueError:
-        raise SystemExit('Интервал должен быть не меньше 5 секунд, смещение UTC задаётся как +07:00.') from None
+        raise SystemExit('Интервал должен быть не меньше 2 секунд, смещение UTC задаётся как +07:00.') from None
     telegram = Telegram(token)
     try:
         identity = telegram.call('getMe')

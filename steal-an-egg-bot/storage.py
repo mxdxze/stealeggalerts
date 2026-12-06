@@ -58,6 +58,7 @@ class Storage:
         ''')
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO metadata VALUES (?, ?)', ('since', int(time.time())))
+            self.db.execute('INSERT OR IGNORE INTO metadata VALUES (?, ?)', ('pluvarion_since', int(time.time())))
             self.add_locations(BIOMES)
             self.migrate_locations()
 
@@ -124,7 +125,7 @@ class Storage:
 
     def ingest(self, alerts, now):
         alerts = sorted(alerts, key=lambda alert: alert.at)
-        since = self.db.execute("SELECT value FROM metadata WHERE key = 'since'").fetchone()[0]
+        since = dict(self.db.execute("SELECT key, value FROM metadata"))
         with self.db:
             self.db.execute('DELETE FROM outbox WHERE expires <= ?', (now,))
             self.db.execute('DELETE FROM seen WHERE at < ?', (now - 86400,))
@@ -132,7 +133,8 @@ class Storage:
             subscribers = [(row['id'], json.loads(row['prefs']), row['enabled_since']) for row in
                            self.db.execute('SELECT * FROM chats WHERE enabled_since IS NOT NULL')]
             for alert in alerts:
-                if not alert.at <= now < alert.expires or (not alert.scheduled and alert.at < since):
+                cutoff = since['pluvarion_since'] if alert.id.startswith('egg:pluvarion:') else since['since']
+                if not alert.at <= now < alert.expires or (not alert.scheduled and alert.at < cutoff):
                     continue
                 inserted = self.db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?)',
                                            (alert.id, alert.at, json.dumps(asdict(alert))))
@@ -155,7 +157,12 @@ class Storage:
                                   JOIN seen ON seen.id = outbox.alert
                                   WHERE outbox.next_try <= ? AND outbox.expires > ?
                                   ORDER BY outbox.next_try, seen.at LIMIT 30''', (now, now))
-        return [(row['chat'], Alert(**json.loads(row['payload']))) for row in rows]
+        alerts = []
+        for row in rows:
+            payload = json.loads(row['payload'])
+            payload.pop('income', None)  # Queued eggs from older releases included this field.
+            alerts.append((row['chat'], Alert(**payload)))
+        return alerts
 
     def finish(self, chat_id, alert_id, retry_at=None, record_scheduled=False):
         with self.db:
